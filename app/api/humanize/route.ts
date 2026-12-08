@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { ModelProvider, StylePreset, Intensity } from '@/lib/types';
 import { getSystemPrompt, getSelfCheckPrompt, getCorpusAwareSystemPrompt, LEVEL_PARAMS } from '@/lib/prompts';
 import { getAzerbaijaniPolishPrompt } from '@/lib/prompts-az';
-import { findAzerbaijaniRewriteIssues } from '@/lib/az-quality';
+import {
+  findAzerbaijaniRewriteIssues,
+  isBibliographyOnlyChunk,
+  isOutputValidAzerbaijani,
+} from '@/lib/az-quality';
 import { getProvider, isCliOnlyProvider, resolveModelId } from '@/lib/providers';
 import { generateWithProvider } from '@/lib/server/providers-runtime';
 import { detectAI } from '@/lib/detector';
@@ -147,16 +151,63 @@ export async function POST(request: NextRequest) {
       if (styleModel) calibrateWithCorpus(styleModel);
     }
 
-    // Higher intensity -> higher temperature for higher perplexity (less
-    // predictable = harder to detect).
-    const params = intensity === 'ninja'
-      ? { temperature: 0.95, topP: 0.95 }
-      : (intensity === 'aggressive' || style === 'stealth')
-        ? { temperature: 0.92, topP: 0.95 }
-        : { temperature: 0.88, topP: 0.95 };
     const effectiveLanguage = (language === 'auto' || !language)
       ? (isAzerbaijaniText(text) ? 'az' : language)
       : language;
+
+    // Higher intensity -> higher temperature for higher perplexity, EXCEPT in
+    // Azerbaijani where >0.82 temperature on open-weight models (Qwen/GPT-OSS/Llama)
+    // causes random foreign-language drift (Chinese/English/Turkish tokens).
+    const params = effectiveLanguage === 'az'
+      ? (intensity === 'ninja'
+          ? { temperature: 0.78, topP: 0.90 }
+          : intensity === 'aggressive' || style === 'stealth'
+            ? { temperature: 0.74, topP: 0.90 }
+            : intensity === 'medium'
+              ? { temperature: 0.66, topP: 0.90 }
+              : { temperature: 0.55, topP: 0.88 })
+      : (intensity === 'ninja'
+          ? { temperature: 0.95, topP: 0.95 }
+          : (intensity === 'aggressive' || style === 'stealth')
+            ? { temperature: 0.92, topP: 0.95 }
+            : { temperature: 0.88, topP: 0.95 });
+
+    // Helper: generate a chunk with automatic Azerbaijani output-language validation & retry.
+    // If an LLM drifts into English, Chinese, Russian, or pure Turkish on an Azerbaijani
+    // chunk, retry up to 2 times at lower temperature with a strict Azerbaijani reminder.
+    const generateChunkSafe = async (
+      prov: ModelProvider,
+      key: string,
+      sysPrompt: string,
+      sourceChunk: string,
+      userPrompt: string,
+      lang: string | undefined,
+      genOpts: { model?: string; temperature: number; topP: number },
+    ): Promise<string> => {
+      if (lang === 'az' && isBibliographyOnlyChunk(sourceChunk)) {
+        return sourceChunk;
+      }
+      let out = await generateWithProvider(prov, key, sysPrompt, userPrompt, genOpts);
+      if (lang !== 'az') return out;
+
+      let check = isOutputValidAzerbaijani(sourceChunk, out);
+      const retryTemps = [Math.min(0.55, genOpts.temperature), 0.38];
+      for (let attempt = 0; !check.valid && attempt < retryTemps.length; attempt++) {
+        const strictReminder =
+          '\n\nXƏBƏRDARLIQ: Əvvəlki cavab başqa dildə çıxdı. Bu dəfə MÜTLƏQ 100% AZƏRBAYCAN DİLİNDƏ ("ə, ı, ö, ü, ç, ş, ğ" hərfləri ilə) yaz. Heç bir başqa dil işlətmə!';
+        const retryOut = await generateWithProvider(prov, key, sysPrompt, userPrompt + strictReminder, {
+          ...genOpts,
+          temperature: retryTemps[attempt],
+          topP: 0.85,
+        });
+        const retryCheck = isOutputValidAzerbaijani(sourceChunk, retryOut);
+        if (retryCheck.valid) return retryOut;
+        out = retryOut;
+        check = retryCheck;
+      }
+      // Last-resort safety: never ship foreign-script/wrong-language garbage to the user
+      return check.valid ? out : sourceChunk;
+    };
 
     const systemPrompt = useCorpus
       ? getCorpusAwareSystemPrompt(style, writingSample, undefined, effectiveLanguage, freezeWords, intensity)
@@ -187,11 +238,19 @@ export async function POST(request: NextRequest) {
               const placeholderNote = containsPlaceholders(chunks[j])
                 ? '\n\nVacib: __PROTECT_N__ işarələrini dəyişmədən eynilə saxla.'
                 : '';
-              const out = await generateWithProvider(model, effectiveApiKey, itemPrompt, chunks[j] + placeholderNote, {
-                model: modelId,
-                temperature: params.temperature,
-                topP: params.topP,
-              });
+              const out = await generateChunkSafe(
+                model,
+                effectiveApiKey,
+                itemPrompt,
+                chunks[j],
+                chunks[j] + placeholderNote,
+                itemLang,
+                {
+                  model: modelId,
+                  temperature: params.temperature,
+                  topP: params.topP,
+                }
+              );
               rewritten += (j > 0 ? '\n\n' : '') + out;
             }
           }
@@ -265,11 +324,19 @@ export async function POST(request: NextRequest) {
             : '\n\nCRITICAL: Reproduce every __PROTECT_N__ placeholder token EXACTLY as written with no modifications.')
           : '';
         const chunkPrompt = chunks[i] + buildLangNote(chunks[i]) + placeholderNote;
-        const result = await generateWithProvider(model, effectiveApiKey, systemPrompt, chunkPrompt, {
-          model: modelId,
-          temperature: params.temperature,
-          topP: params.topP,
-        });
+        const result = await generateChunkSafe(
+          model,
+          effectiveApiKey,
+          systemPrompt,
+          chunks[i],
+          chunkPrompt,
+          effectiveLanguage,
+          {
+            model: modelId,
+            temperature: params.temperature,
+            topP: params.topP,
+          }
+        );
         humanizedText += (i > 0 ? '\n\n' : '') + result;
       }
     }
@@ -334,18 +401,26 @@ export async function POST(request: NextRequest) {
         const audit = findAzerbaijaniRewriteIssues(maskedText, currentText);
         const shouldRunPolish =
           (intensity === 'ninja' && audit.needsPolish) ||
-          (intensity === 'aggressive' && audit.issues.length >= 2);
+          (intensity === 'aggressive' && (audit.issues.length >= 2 || audit.misdirCount >= 3 || audit.verbatimOverlapRatio > 0.12));
         if (shouldRunPolish) {
           try {
             const polishPrompt = getAzerbaijaniPolishPrompt(audit.issues, style as StylePreset);
             const polishChunks = chunkText(currentText, chunkSize);
             let polished = '';
             for (let i = 0; i < polishChunks.length; i++) {
-              const out = await generateWithProvider(model, effectiveApiKey, polishPrompt, polishChunks[i], {
-                model: modelId,
-                temperature: 0.45,
-                topP: 0.90,
-              });
+              const out = await generateChunkSafe(
+                model,
+                effectiveApiKey,
+                polishPrompt,
+                polishChunks[i],
+                polishChunks[i],
+                effectiveLanguage,
+                {
+                  model: modelId,
+                  temperature: 0.45,
+                  topP: 0.88,
+                }
+              );
               polished += (i > 0 ? '\n\n' : '') + out;
             }
             const polishGuard = applyRewriteRegressionGuard({

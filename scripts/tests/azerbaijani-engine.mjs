@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { splitIntoSentences, isAzerbaijaniText, toLowerLocale } from '../../lib/text-utils';
 import { getCorpusAwareSystemPrompt, getRehumanizePrompt, SAMPLE_AZ_AI_TEXT } from '../../lib/prompts';
 import { getAzerbaijaniGrammarPrompt, getAzerbaijaniPolishPrompt } from '../../lib/prompts-az';
-import { findAzerbaijaniRewriteIssues } from '../../lib/az-quality';
+import {
+  findAzerbaijaniRewriteIssues,
+  isBibliographyOnlyChunk,
+  isOutputValidAzerbaijani,
+} from '../../lib/az-quality';
 import { postprocess, stripAILexiconAZ } from '../../lib/postprocess';
 import { detectAI, getDetailedDetectionReport } from '../../lib/detector';
 import { localHumanizeText } from '../../lib/local-humanizer';
@@ -49,8 +53,9 @@ test('getCorpusAwareSystemPrompt never leaks English corpus rules into Azerbaija
 
   assert.doesNotMatch(light, /CORPUS-CALIBRATED STYLE TARGETS/i);
   assert.doesNotMatch(light, /CONTRACTIONS/i);
-  assert.match(light, /YÜNGÜL \/ LIGHT/);
-  assert.match(ninja, /MAKSİMUM \/ NINJA/);
+  assert.match(light, /YÜNGÜL/);
+  assert.match(ninja, /MAKSİMUM/);
+  assert.doesNotMatch(light, /BURSTINESS ENGINE|ANTI-DETECTION CORE|FREEZE WORDS/i);
   assert.match(light, /NÜMUNƏ \(AKADEMİK/);
   assert.doesNotMatch(light, /təbiiiləşdir/);
 
@@ -193,4 +198,30 @@ test('silent Azerbaijani Pass-2 quality audit catches copied 5-grams, repetitive
   const cleanRewrite = `Telekommunikasiya şəbəkələrində rəqəmsal siqnal emalı üçün sonlu impuls cavablı filtrlər tez-tez seçilir. Onların əsas üstünlüyü çıxışın yalnız məhdud sayda giriş nümunəsindən asılı olmasıdır. Bu mexanizm sistemin sabit işləməsinə kömək edir.`;
   const goodAudit = findAzerbaijaniRewriteIssues(original, cleanRewrite);
   assert.equal(goodAudit.needsPolish, false);
+});
+
+test('language guard rejects English, Chinese, Russian, and pure Turkish drift while accepting valid Azerbaijani', () => {
+  const src = 'Təklif olunan modelin iş prinsipi Python mühitində diskret hadisəli simulyasiya vasitəsilə yoxlanılmışdır və nəticələr göstərilib.';
+  assert.equal(isOutputValidAzerbaijani(src, 'The proposed model was tested in Python using discrete event simulation and the results are presented here.').valid, false);
+  assert.equal(isOutputValidAzerbaijani(src, '该模型的工作原理在Python环境中通过离散事件仿真进行了测试。').valid, false);
+  assert.equal(isOutputValidAzerbaijani(src, 'Принцип работы предложенной модели был проверен в среде Python с помощью симуляции.').valid, false);
+  assert.equal(isOutputValidAzerbaijani(src, 'Onerilen modelin calisma prensibi Python ortaminda ayrik olay simulasyonu ile test edildi ve sonuclar sunuldu.').valid, false);
+  assert.equal(isOutputValidAzerbaijani(src, 'Modelin işləmə mexanizmini Python mühitində diskret hadisəli simulyasiya ilə yoxladıq və nəticələri topladıq.').valid, true);
+});
+
+test('bibliography detector preserves English DOI reference lists and audit catches -mışdır/-mişdir chains + missing spaces', () => {
+  const refs = `5. Kınık, H., & Çelik, S. (2021). The role of Turkish drones. Insight Turkey, 23(4), 169-191. https://doi.org/10.25253/99.2021234.10
+6. Bivainis, A. (2022). Multi-dimensional assessment. Security and Defence Quarterly, 38(2), 51-61. https://doi.org/10.35467/sdq/146180`;
+  assert.equal(isBibliographyOnlyChunk(refs), true);
+  assert.equal(isBibliographyOnlyChunk('Bu mətn Azərbaycan dilində yazılmışdır və istinad siyahısı deyil.'), false);
+
+  const misdirText = 'Model yoxlanılmışdır. Nəticələr hesablanmışdır. Qrup nəzərdə tutulmuşdur. Göstərici qiymətləndirilmişdir.';
+  const audit = findAzerbaijaniRewriteIssues('Tam başqa orijinal mətn buradadır ki sözbəsöz üst-üstə düşməsin.', misdirText);
+  assert.equal(audit.needsPolish, true);
+  assert.ok(audit.misdirCount >= 4);
+  assert.ok(audit.issues.some(i => i.includes('-mışdır/-mişdir')));
+
+  const glued = postprocess('Tələblər eyni saxlanılır.Bu sistemdə nəticələr yoxlanılır. https://doi.org/10.1007/s11205', { light: true, style: 'academic' });
+  assert.match(glued, /saxlanılır\. Bu sistemdə/);
+  assert.ok(glued.includes('https://doi.org/10.1007/s11205'), 'DOI URL must stay intact');
 });

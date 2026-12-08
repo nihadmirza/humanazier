@@ -1,13 +1,24 @@
 /**
- * Internal Azerbaijani rewrite quality analyzer (silent, server-side).
- * Used behind the scenes in aggressive/ninja modes to detect leftover verbatim
- * n-gram overlap, repetitive paragraph/sentence openers, AI clichés, Turkish
- * calques, and heavy passive voice so Pass 2 can fix ONLY those exact weak spots.
+ * Internal Azerbaijani rewrite quality analyzer & language guard (silent, server-side).
+ * 1. Prevents wrong-language LLM drift (Chinese, Russian, English, pure Turkish)
+ *    so the route can automatically retry at lower temperature.
+ * 2. Detects pure bibliography/DOI chunks so English citations are preserved verbatim.
+ * 3. Detects leftover verbatim n-gram overlap, `-mışdır/-mişdir` chains, repetitive
+ *    openers, AI clichés, Turkish calques, and heavy passive voice for Pass 2 polish.
  */
 
-import { splitIntoSentences, toLowerLocale } from './text-utils';
+import { isAzerbaijaniText, splitIntoSentences, toLowerLocale } from './text-utils';
 
 const PLACEHOLDER_RE = /__PROTECT_\d+__/g;
+
+// Foreign scripts that should never appear in Azerbaijani output unless present in source
+const FOREIGN_SCRIPT_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]/;
+
+const ENGLISH_STOPWORDS = new Set([
+  'the', 'and', 'that', 'with', 'this', 'from', 'have', 'which', 'their', 'there',
+  'would', 'could', 'should', 'these', 'those', 'between', 'through', 'however',
+  'therefore', 'because', 'while', 'where', 'about', 'into', 'being', 'been',
+]);
 
 const AZ_CLICHES = [
   'qeyd etmək vacibdir ki', 'qeyd etmək lazımdır ki', 'xüsusilə qeyd etmək lazımdır',
@@ -17,6 +28,9 @@ const AZ_CLICHES = [
   'böyük əhəmiyyət daşıyır', 'mühüm əhəmiyyət daşıyır', 'xüsusi əhəmiyyətə malikdir',
   'əsas istiqamətlərindən biridir', 'ən mühüm üstünlüklərindən biri', 'digər mühüm üstünlük',
   'geniş tətbiq sahələri yaradır', 'aktual tədqiqat istiqamətlərindəndir',
+  'vahid sistemdə birləşdirir', 'bütün mərhələlərini əhatə edir',
+  'nəticələri aşağıdakı kimidir', 'aşağıdakı kimidir',
+  'müqayisə etməyə imkan verir', 'öz əksini tapmışdır', 'şərait yaratmışdır',
   'nəticə etibarilə', 'nəticə olaraq', 'yekun olaraq', 'xülasə olaraq',
   'müasir dünyada', 'müasir dövrdə', 'rəqəmsal əsrdə', 'qloballaşan dünyada',
   'özündə ehtiva edir', 'böyük potensiala malikdir', 'müsbət təsir göstərir',
@@ -29,6 +43,8 @@ const AZ_CALQUES = [
   'sürəc', 'sürəci', 'sürəclər', 'düzəy', 'uyğulama', 'uyğulamalar',
   'gəlişmiş', 'dəyərləndirmək', 'örtüşən',
 ];
+
+const AZ_MISDIR_RE = /(?<!\p{L})\p{L}{3,}(?:mışdır|mişdir|muşdur|müşdür)(?!\p{L})/giu;
 
 function cleanWords(text: string): string[] {
   return toLowerLocale(text.replace(PLACEHOLDER_RE, ' '), true)
@@ -43,6 +59,77 @@ function buildNgrams(words: string[], n: number): Set<string> {
   return set;
 }
 
+/**
+ * Detect whether a chunk consists almost entirely of academic bibliography /
+ * citation entries (DOIs, year citations like `(2024).`, journal volume/pages).
+ * These must be preserved verbatim rather than rewritten or translated.
+ */
+export function isBibliographyOnlyChunk(chunk: string): boolean {
+  const lines = chunk
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length > 0);
+  if (lines.length === 0) return false;
+  let refLines = 0;
+  for (const line of lines) {
+    const hasDoiOrProtect = /doi\.org|__PROTECT_\d+__/i.test(line);
+    const hasYearCitation = /\(\d{4}\)\./.test(line);
+    const hasNumberedRef = /^\d{1,3}\.\s*[A-ZÇƏĞIİÖŞÜ][\p{L}-]+,\s*[A-ZÇƏĞIİÖŞÜ]\./u.test(line);
+    if (hasNumberedRef || (hasYearCitation && (hasDoiOrProtect || /\d+\(\d+\),\s*\d+[-–]\d+/.test(line)))) {
+      refLines++;
+    }
+  }
+  // If most non-empty lines are citations (and the chunk lacks Azerbaijani prose), skip rewriting
+  return refLines >= 2 && refLines / lines.length >= 0.5 && !/[əƏ]/.test(chunk);
+}
+
+/**
+ * Validate that an LLM rewrite of an Azerbaijani source chunk is genuinely in
+ * Azerbaijani and did not drift into English, Chinese, Russian, Arabic, or
+ * pure Turkish (no `ə`/`Ə`).
+ */
+export function isOutputValidAzerbaijani(sourceChunk: string, output: string): { valid: boolean; reason?: string } {
+  const cleanedOut = (output || '').replace(PLACEHOLDER_RE, ' ').trim();
+  const cleanedSrc = (sourceChunk || '').replace(PLACEHOLDER_RE, ' ').trim();
+
+  if (!cleanedOut) return { valid: false, reason: 'empty_output' };
+
+  // 1. Reject unexpected foreign scripts (CJK, Cyrillic, Arabic, etc.) not in the source
+  if (FOREIGN_SCRIPT_RE.test(cleanedOut) && !FOREIGN_SCRIPT_RE.test(cleanedSrc)) {
+    return { valid: false, reason: 'foreign_script_detected' };
+  }
+
+  const outWords = cleanWords(cleanedOut);
+  const srcWords = cleanWords(cleanedSrc);
+
+  // If the source itself wasn't Azerbaijani (e.g., short English heading/table), allow it
+  if (!isAzerbaijaniText(cleanedSrc)) {
+    return { valid: true };
+  }
+
+  // 2. Reject English drift: count English stopwords that weren't in the source
+  if (outWords.length >= 12) {
+    const srcEnHits = srcWords.filter(w => ENGLISH_STOPWORDS.has(w)).length;
+    const outEnHits = outWords.filter(w => ENGLISH_STOPWORDS.has(w)).length;
+    if (outEnHits >= 4 && outEnHits > srcEnHits + 3 && outEnHits / outWords.length >= 0.12) {
+      return { valid: false, reason: 'english_drift' };
+    }
+  }
+
+  // 3. Reject Turkish / non-Azerbaijani drift: if source uses 'ə'/'Ə' and output
+  //    has 15+ words with ZERO 'ə'/'Ə' characters, the model switched to Turkish or another language.
+  if (/[əƏ]/.test(cleanedSrc) && outWords.length >= 15 && !/[əƏ]/.test(cleanedOut)) {
+    return { valid: false, reason: 'missing_azerbaijani_schwa' };
+  }
+
+  // 4. Overall Azerbaijani detector check for substantial outputs
+  if (outWords.length >= 10 && !isAzerbaijaniText(cleanedOut)) {
+    return { valid: false, reason: 'not_azerbaijani' };
+  }
+
+  return { valid: true };
+}
+
 export interface AzPolishAudit {
   needsPolish: boolean;
   issues: string[];
@@ -50,6 +137,8 @@ export interface AzPolishAudit {
   verbatimSamples: string[];
   repetitiveOpeners: string[];
   passiveRatio: number;
+  misdirCount: number;
+  misdirRatio: number;
 }
 
 export function findAzerbaijaniRewriteIssues(original: string, candidate: string): AzPolishAudit {
@@ -116,7 +205,17 @@ export function findAzerbaijaniRewriteIssues(original: string, candidate: string
     issues.push(`Eyni başlanğıcla təkrarlanan cümlələrin girişini müxtəlifləşdir: "${repetitiveOpeners.slice(0, 3).join('", "')}"`);
   }
 
-  // 4. Excessive passive voice ratio (> 32%)
+  // 4. `-mışdır / -mişdir / -muşdur / -müşdür` epidemic (strongest Azerbaijani academic AI tell)
+  const misdirMatches = candidate.replace(PLACEHOLDER_RE, ' ').match(AZ_MISDIR_RE) ?? [];
+  const misdirCount = misdirMatches.length;
+  const misdirRatio = sentences.length >= 3 ? misdirCount / sentences.length : 0;
+  if (misdirCount >= 3 || misdirRatio > 0.25) {
+    issues.push(
+      `Ardıcıl "-mışdır/-mişdir/-muşdur/-müşdür" sonluqlarını (${misdirCount} dəfə) seyrəlt: onları təbii "-dı/-di", "-ıb/-ib", indiki zaman ("-ır/-ir") və fəal xəbərlərlə növbələşdir.`
+    );
+  }
+
+  // 5. Excessive passive voice ratio (> 32%)
   const azPassiveRe = /(?<!\p{L})\p{L}+(?:ıl|il|ul|ül|ın|in|un|ün)(?:dı|di|du|dü|mış|miş|muş|müş|ır|ir|ur|ür|acaq|əcək|maqdadır|məkdədir)(?!\p{L})/giu;
   let passiveHits = 0;
   for (const s of sentences) {
@@ -124,8 +223,8 @@ export function findAzerbaijaniRewriteIssues(original: string, candidate: string
     if (m) passiveHits += m.length;
   }
   const passiveRatio = sentences.length >= 3 ? passiveHits / sentences.length : 0;
-  if (passiveRatio > 0.35) {
-    issues.push('Məchul növ fellərin ("istifadə olunur", "tətbiq edilir", "təmin edilir") sayını azaldıb icraçı aydın olan yerlərdə fəal fellər işlət.');
+  if (passiveRatio > 0.36) {
+    issues.push('Məchul növ fellərin ("istifadə olunur", "tətbiq edilir", "təmin edilir", "hesablanmışdır") sayını azaldıb icraçı aydın olan yerlərdə fəal fellər işlət.');
   }
 
   return {
@@ -135,5 +234,7 @@ export function findAzerbaijaniRewriteIssues(original: string, candidate: string
     verbatimSamples,
     repetitiveOpeners,
     passiveRatio: Math.round(passiveRatio * 100) / 100,
+    misdirCount,
+    misdirRatio: Math.round(misdirRatio * 100) / 100,
   };
 }

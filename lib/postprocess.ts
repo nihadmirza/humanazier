@@ -966,6 +966,8 @@ const AZ_AI_LEXICON_PHRASES: { phrase: string; rep: string; trailer?: boolean }[
   { phrase: 'xüsusi əhəmiyyətə malikdir', rep: 'xüsusi yer tutur' },
   { phrase: 'geniş istifadə olunur', rep: 'geniş tətbiq edilir' },
   { phrase: 'müsbət təsir göstərir', rep: 'müsbət təsir edir' },
+  { phrase: 'öz əksini tapmışdır', rep: 'əks olunub' },
+  { phrase: 'nəticələri aşağıdakı kimidir', rep: 'nəticələri belədir' },
   { phrase: 'başqa sözlə desək', rep: 'yəni, ', trailer: true },
   { phrase: 'başqa sözlə', rep: 'yəni, ', trailer: true },
   { phrase: 'bu düsturdan göründüyü kimi', rep: 'bu ifadədən görünür ki, ', trailer: true },
@@ -1285,6 +1287,10 @@ export function postprocess(text: string, options?: PostProcessOptions): string 
   // can inject English words or break Azerbaijani grammar.
   if (isAzerbaijaniText(result)) {
     result = stripAILexiconAZ(result);
+    // Repair missing spaces after sentence-ending periods (common in Word/PDF paste:
+    // "saxlanılır.Bu" -> "saxlanılır. Bu"). URLs, emails, code, and LaTeX are already
+    // masked via extractRegions(), so only prose sentence boundaries are affected.
+    result = result.replace(/(?<=[\p{Ll}])\.(?=[\p{Lu}])/gu, '. ');
     // Clean up ([ \t] so paragraph breaks survive)
     result = result
       .replace(/,\s*,/g, ',')
